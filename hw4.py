@@ -33,6 +33,439 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+from textwrap import wrap
+from typing import Callable
+
+from bs4 import BeautifulSoup, Tag
+from rank_bm25 import BM25Okapi
+
+
+YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d|[.,]\d)")
+REPORT_YEAR = re.compile(r"\b(?:fy\s*|(?:full )?year\s+|annual report\s+)((?:19|20)\d{2})\b", re.I)
+REPORT_TYPES = (
+    ("earnings_call", re.compile(r"\b(?:earnings|results|conference)[ -]+(?:conference[ -]+)?call\b", re.I)),
+    ("research_report", re.compile(r"\b(?:results review|research report|equity research)\b", re.I)),
+    ("annual_report", re.compile(r"\bannual report\b", re.I)),
+)
+RESEARCH_QUERY = re.compile(
+    r"\b(?:rating|investment recommendation|target price|price target|"
+    r"forecast\w*|estimates?|results review|research report)\b",
+    re.I,
+)
+FORECAST_QUERY = re.compile(r"\b(?:forecast\w*|estimat\w*|guid\w*|project\w*|outlook|expect\w*)\b", re.I)
+BROKER_ROLE = re.compile(
+    r"\b(?:does|did)\s+(.+?)\s+(?:give\s+|assign\s+|set\s+for\b|"
+    r"place\s+(?:(?:a|the)\s+target price\s+)?on\b|"
+    r"(?:forecast|estimate|project|predict)\s+for\b)",
+    re.I,
+)
+COMPANY_PROMPT = """Extract the names of all companies the question asks about.
+Copy each name as it appears in the question, without possessive endings.
+Include both companies in a comparison and include companies even if they are unfamiliar.
+Exclude a broker, an audit firm, or any other organisation that only provides a report, rating,
+forecast or audit for the target company. Never infer or correct a company name.
+For example, in "What rating does Broker Z give Company X?", extract only "Company X".
+Reply with one JSON object containing only the key "companies", whose value is a list of strings.
+Question: {question}"""
+
+
+def _text(tag: Tag) -> str:
+    return " ".join(tag.get_text(" ", strip=True).split())
+
+
+def _bounded_lines(text: str, limit: int) -> list[str]:
+    return [text] if len(text) <= limit else wrap(text, width=limit, break_on_hyphens=False)
+
+
+def _pack(lines: list[str], limit: int, prefix: str = "") -> list[str]:
+    """Pack complete lines and repeat the optional heading on each passage."""
+    output = []
+    current = prefix
+    available = limit - (len(prefix) + 1 if prefix else 0)
+    for line in lines:
+        for part in _bounded_lines(line, available):
+            if current and len(current) + 1 + len(part) > limit:
+                output.append(current)
+                current = prefix
+            current = f"{current}\n{part}" if current else part
+    if current:
+        output.append(current)
+    return output
+
+
+def _table_lines(table: Tag) -> list[str]:
+    caption = table.find("caption", recursive=False)
+    lines = _bounded_lines(_text(caption), MAX_LINE_CHARS) if caption and _text(caption) else []
+    headers: list[str] = []
+    for row in table.find_all("tr"):
+        if row.find_parent("table") is not table:
+            continue
+        cells = row.find_all(["td", "th"], recursive=False)
+        if not cells:
+            continue
+        if len(cells) == 1:
+            lines.extend(_bounded_lines(_text(cells[0]), MAX_LINE_CHARS))
+            continue
+        if row.find_parent("thead") or (not headers and all(cell.name == "th" for cell in cells)):
+            headers = []
+            for cell in cells:
+                headers.extend([_text(cell)] * int(cell.get("colspan", 1)))
+            continue
+        label = _text(cells[0])
+        line = label
+        column = 1
+        for cell in cells[1:]:
+            value = _text(cell)
+            header = headers[column] if column < len(headers) else ""
+            field = f"{header}: {value}" if header else value
+            candidate = f"{line} | {field}"
+            if len(candidate) > MAX_LINE_CHARS:
+                if line != label:
+                    lines.extend(_bounded_lines(line, MAX_LINE_CHARS))
+                line = f"{label} | {field}"
+            else:
+                line = candidate
+            column += int(cell.get("colspan", 1))
+        lines.extend(_bounded_lines(line, MAX_LINE_CHARS))
+    return [line for line in lines if line]
+
+
+def _document_metadata(file_name: str, soup: BeautifulSoup) -> dict:
+    name = _text(soup.h1) if soup.h1 else ""
+    company = re.sub(r"\s+\([A-Z0-9 .:-]+\)$", "", name)
+    cover = [soup.title, soup.select_one(".subtitle"), soup.h2]
+    title = " ".join(_text(tag) for tag in cover if tag)
+    doc_type = next((kind for kind, pattern in REPORT_TYPES if pattern.search(title)), "annual_report")
+    year = REPORT_YEAR.search(title)
+    if not company or not year:
+        raise ValueError(f"Missing company or fiscal year in {file_name}")
+    metadata = {
+        "source": file_name,
+        "company": company,
+        "fiscal_year": int(year.group(1)),
+        "doc_type": doc_type,
+    }
+    broker = soup.select_one(".broker")
+    if doc_type == "research_report" and broker:
+        metadata["broker"] = re.split(r"\s*[|—]\s*", _text(broker), maxsplit=1)[0]
+    return metadata
+
+
+def _prose_blocks(soup: BeautifulSoup) -> list[Tag]:
+    body = soup.body or soup
+    return [
+        tag for tag in body.find_all(["h1", "h2", "h3", "p", "li", "table"])
+        if not tag.find_parent(["table", "nav", "footer", "li", "p"])
+    ]
+
+
+def _prose_chunks(lines: list[str], heading: str, metadata: dict) -> list[Document]:
+    if not lines:
+        return []
+    chunks = []
+    for passage in _pack(lines, MAX_CHUNK_CHARS, heading[:MAX_LINE_CHARS]):
+        years = sorted({int(match.group()) for match in YEAR.finditer(passage)})
+        chunks.append(Document(page_content=passage, metadata={**metadata, "covered_years": years}))
+    return chunks
+
+
+@lru_cache(maxsize=1)
+def _query_model() -> ChatDeepSeek:
+    return make_llm(max_tokens=160)
+
+
+def _asks_to_compare(question: str) -> bool:
+    return bool(
+        re.search(r"\b(?:compare|comparing)\b", question, re.I)
+        or re.search(r"\bwhich\s+(?:company|of\b).+\b(?:or|versus|vs)\b", question, re.I)
+        or re.search(r"^\s*between\b.+\band\b.+[,:]\s*(?:who|which)\b", question, re.I)
+    )
+
+
+@lru_cache(maxsize=2048)
+def _extract_companies(question: str) -> tuple[str, ...]:
+    response = _query_model().invoke(COMPANY_PROMPT.format(question=question))
+    content = str(response.content).strip()
+    content = re.sub(r"\A\x60{3}(?:json)?\s*|\s*\x60{3}\Z", "", content, flags=re.I)
+    data = json.loads(content)
+    companies = data.get("companies") if isinstance(data, dict) else None
+    if not isinstance(companies, list) or not companies:
+        raise ValueError("Expected a non-empty companies list")
+    names = {}
+    question_key = f" {company_key(question)} "
+    for name in companies:
+        key = company_key(name) if isinstance(name, str) else ""
+        if not key or f" {key} " not in question_key:
+            raise ValueError("A company name was absent from the question")
+        names[key] = name.strip()
+    if _query_type(question) == "research_report" and (provider := BROKER_ROLE.search(question)):
+        names.pop(company_key(provider.group(1)), None)
+    if not names:
+        raise ValueError("No target company remained after checking the provider")
+    if _asks_to_compare(question) and len(names) < 2:
+        raise ValueError("A company comparison requires both names")
+    return tuple(names.values())
+
+
+def _query_type(question: str) -> str:
+    if REPORT_TYPES[0][1].search(question):
+        return "earnings_call"
+    return "research_report" if RESEARCH_QUERY.search(question) else "annual_report"
+
+
+PHRASES = (
+    (r"\bchief executive officer\b", "ceo"),
+    (r"\bchief financial officer\b", "cfo"),
+    (r"\b(?:(?:external|independent) )?auditors?\b|\b(?:audit|accounting) firms?\b", "auditor"),
+    (r"\baudited\b", "auditor"),
+    (r"\b(?:employee counts?|number of employees|head ?count|employees?|employs?|employed)\b", "headcount"),
+    (r"\b(?:headquarters|headquartered|head offices?)\b", "headquarters"),
+    (r"\baccounts? receivables?\b", "receivable"),
+    (r"\bcash equivalents?\b", "cash equivalent"),
+    (r"\binventories\b", "inventory"),
+    (r"\bborrowings\b", "borrowing"),
+    (r"\brevenues\b", "revenue"),
+    (r"\b(?:business )?divisions?\b", "segment"),
+    (r"\b(?:net cash (?:from|provided by) operating activities|operating cash flow)\b", "operating cash flow"),
+    (r"\b(?:(?:share|stock) (?:repurchases?|buybacks?)|buybacks?)\b", "buyback"),
+    (r"\bprogrammes?\b|\bprograms\b", "program"),
+    (r"\b(?:target price|price target)\b", "target price"),
+    (r"\binvestment (?:rating|recommendation)\b", "rating"),
+    (r"\b(?:review of (?:the )?results|results review)\b", "results review"),
+)
+SEARCH_STOPWORDS = frozenset("""
+    a an and are as at be by did do does for from had has have how in is it its of on or s than that the
+    their to was were what when where which who whose with would company companies versus vs
+    reported report amount amounted size value hold held higher greater more largest least lower
+    many much large larger smaller fewer
+    end ending ended year years fiscal fy annual december dec quarter fourth q q4 usd us million millions
+    billion billions percent percentage dollars cents people currency management announce announced
+    set give gives assign assigned review results investment financial statements shares months month research
+    earnings conference call city forecast forecasts forecasted estimate estimates estimated
+    guide guided guidance project projected outlook expect expects expected generated generate earn earned
+    serve serves served
+""".split())
+
+
+def _search_text(text: str) -> str:
+    text = re.sub(r"(?<=\w)['’]s\b", "", text.lower())
+    text = " ".join(re.findall(r"[a-z]+|\d+(?:[.,]\d+)*", text))
+    for pattern, replacement in PHRASES:
+        text = re.sub(pattern, replacement, text)
+    return text
+
+
+def _tokenize(text: str) -> list[str]:
+    return [word for word in _search_text(text).split() if word not in SEARCH_STOPWORDS]
+
+
+def _whitespace_tokens(text: str) -> list[str]:
+    return text.lower().split()
+
+
+@dataclass
+class SearchIndex:
+    chunks: list[Document]
+    by_company: dict[str, list[int]]
+    brokers: tuple[str, ...]
+    bm25: BM25Okapi | None
+    tokenize: Callable[[str], list[str]]
+
+
+def _make_index(chunks: list[Document], tokenize: Callable[[str], list[str]]) -> SearchIndex:
+    by_company = defaultdict(list)
+    brokers = set()
+    for position, chunk in enumerate(chunks):
+        by_company[company_key(chunk.metadata["company"])].append(position)
+        if broker := chunk.metadata.get("broker"):
+            brokers.add(broker)
+    terms = [tokenize(chunk.page_content) for chunk in chunks]
+    engine = BM25Okapi(terms) if any(terms) else None
+    return SearchIndex(chunks, dict(by_company), tuple(sorted(brokers)), engine, tokenize)
+
+
+@dataclass(frozen=True)
+class SearchRequest:
+    year: int | None
+    doc_type: str
+    terms: frozenset[str]
+    phrase: str
+    forecast: bool
+    broker: str | None
+    numeric: bool
+
+
+def _mentioned_broker(index: SearchIndex, question: str) -> str | None:
+    question_words = f" {_search_text(question)} "
+    return next((broker for broker in index.brokers if f" {_search_text(broker)} " in question_words), None)
+
+
+def _search_request(question: str, parsed: dict, broker: str | None) -> SearchRequest:
+    text = f" {_search_text(question)} "
+    text = re.sub(r"^ name\b", " ", text)
+    if _asks_to_compare(question):
+        text = re.sub(r"^ between\b", " ", text)
+    text = re.sub(r"\b(?:at the )?close of\b", " end of ", text)
+    for name in [*parsed["companies"], broker]:
+        if name:
+            text = re.sub(rf"\b{re.escape(_search_text(name))}\b", " ", text)
+    if " revenue " in text:
+        text = re.sub(r"\brecord(?:ed)?\b", " ", text)
+    if parsed["doc_type"] == "research_report" and " target price " in text:
+        text = re.sub(r"\bplace(?:d)?(?=\s+(?:(?:a|the)\s+target price\s+)?on\b)", " ", text)
+    terms = tuple(dict.fromkeys(
+        term for term in text.split() if term.isalpha() and term not in SEARCH_STOPWORDS
+    ))
+    return SearchRequest(
+        parsed["fiscal_year"], parsed["doc_type"], frozenset(terms), " ".join(terms),
+        bool(FORECAST_QUERY.search(question)), broker,
+        not bool(set(terms) & {"headquarters", "cfo", "ceo", "auditor", "rating"}),
+    )
+
+
+def _has_number(text: str) -> bool:
+    return any(not YEAR.fullmatch(number) for number in NUMBER_RE.findall(text))
+
+
+def _year_in(text: str, year: int) -> bool:
+    return any(int(match.group()) == year for match in YEAR.finditer(text))
+
+
+def _table_evidence(line: str, chunk: Document, request: SearchRequest) -> float:
+    label, *fields = line.split(" | ")
+    label_text = _search_text(label)
+    if not fields:
+        return 0.0
+    caption = chunk.metadata["table_caption"]
+    for field in fields:
+        header, _, value = field.partition(": ")
+        if not value or value in {"—", "–", "-", "N/A", "n/a"}:
+            continue
+        column_year = YEAR.search(header)
+        year = int(column_year.group()) if column_year else chunk.metadata["fiscal_year"]
+        estimated = bool(re.search(r"\d{4}E\b|\bestimat", header, re.I))
+        if request.year is not None and year != request.year:
+            continue
+        if estimated != request.forecast:
+            continue
+        term_text = _search_text(f"{caption} {label} {header}")
+        if not request.numeric:
+            term_text += f" {_search_text(value)}"
+        if not request.terms.issubset(term_text.split()):
+            continue
+        if request.numeric and not _has_number(value):
+            continue
+        if request.phrase in {"total assets", "total equity"} and label_text != request.phrase:
+            continue
+        cash_qualifiers = {"beginning", "increase", "decrease"}
+        if {"cash", "equivalent"} <= request.terms and (
+            (cash_qualifiers & set(label_text.split())) - request.terms
+        ):
+            continue
+        direct = request.phrase == label_text or f" {request.phrase} " in f" {label_text} "
+        return 9.0 + 2.0 * direct
+    return 0.0
+
+
+def _prose_evidence(line: str, chunk: Document, request: SearchRequest) -> float:
+    for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line):
+        sentence_text = _search_text(sentence)
+        if not request.terms.issubset(sentence_text.split()):
+            continue
+        if request.numeric and not _has_number(sentence):
+            continue
+        if request.forecast and not FORECAST_QUERY.search(sentence):
+            continue
+        if request.year is not None:
+            report_year = chunk.metadata["fiscal_year"]
+            if request.year != report_year or request.forecast:
+                if not _year_in(sentence, request.year):
+                    continue
+            elif YEAR.search(sentence) and not _year_in(sentence, request.year):
+                continue
+        return 7.0 if f" {request.phrase} " in f" {sentence_text} " else 6.0
+    return 0.0
+
+
+def _evidence_score(chunk: Document, request: SearchRequest) -> float:
+    if not request.terms:
+        return 0.0
+    score_line = _table_evidence if chunk.metadata.get("table_caption") else _prose_evidence
+    score = max((score_line(line, chunk, request) for line in chunk.page_content.splitlines()), default=0.0)
+    if score and chunk.metadata["fiscal_year"] == request.year and not request.forecast:
+        score += 1.5
+    return score
+
+
+def _scope_score(chunk: Document, request: SearchRequest) -> float:
+    score = 2.0 if chunk.metadata["doc_type"] == request.doc_type else 0.0
+    if request.year is not None and chunk.metadata["fiscal_year"] == request.year:
+        score += 2.0
+    elif request.year in chunk.metadata.get("covered_years", ()):
+        score += 1.0
+    return score
+
+
+def _ranked_chunks(
+    index: SearchIndex,
+    question: str,
+    *,
+    filter_metadata: bool,
+    prefer_evidence: bool,
+    balance_companies: bool,
+    require_evidence: bool,
+) -> list[Document]:
+    if index.bm25 is None:
+        return []
+    lexical = index.bm25.get_scores(index.tokenize(question))
+    if not filter_metadata:
+        ranked = sorted(range(len(index.chunks)), key=lambda i: -lexical[i])
+        return [index.chunks[i] for i in ranked[:MAX_RETRIEVED]]
+
+    parsed = parse_query(question)
+    if not parsed["companies"]:
+        question_key = f" {company_key(question)} "
+        parsed["companies"] = [key for key in index.by_company if f" {key} " in question_key]
+        if _asks_to_compare(question) and len(parsed["companies"]) < 2:
+            parsed["companies"] = []
+    companies = list(dict.fromkeys(company_key(name) for name in parsed["companies"]))
+    if require_evidence and (not companies or any(key not in index.by_company for key in companies)):
+        return []
+    broker = _mentioned_broker(index, question) if parsed["doc_type"] == "research_report" else None
+    request = _search_request(question, parsed, broker)
+    groups = []
+    for company in companies:
+        candidates = index.by_company.get(company, [])
+        if request.doc_type != "annual_report":
+            candidates = [i for i in candidates if index.chunks[i].metadata["doc_type"] == request.doc_type]
+        if request.broker:
+            candidates = [i for i in candidates if index.chunks[i].metadata.get("broker") == request.broker]
+        group = []
+        for i in candidates:
+            chunk = index.chunks[i]
+            evidence = _evidence_score(chunk, request) if prefer_evidence else 0.0
+            if require_evidence and not evidence:
+                continue
+            scope = _scope_score(chunk, request)
+            relevance = (evidence, scope, lexical[i]) if prefer_evidence else (scope, lexical[i])
+            group.append((relevance, i))
+        if require_evidence and not group:
+            return []
+        if group:
+            groups.append(sorted(group, key=lambda item: item[0], reverse=True))
+
+    if not groups:
+        ranked = sorted(range(len(index.chunks)), key=lambda i: -lexical[i])
+        return [index.chunks[i] for i in ranked[:MAX_RETRIEVED]]
+    if require_evidence and len(groups) > MAX_RETRIEVED:
+        return []
+    ranked = [group[0] for group in groups] if balance_companies else [item for group in groups for item in group]
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [index.chunks[i] for _, i in ranked[:MAX_RETRIEVED]]
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -43,7 +476,8 @@ def table_to_text(table_html: str) -> str:
     LLM here.
     """
     ### YOUR CODE HERE
-    return ""
+    table = BeautifulSoup(table_html, "html.parser").find("table")
+    return "\n".join(_table_lines(table)) if table else ""
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -53,7 +487,47 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
     ### YOUR CODE HERE
-    return []
+    soup = BeautifulSoup(html, "html.parser")
+    metadata = _document_metadata(file_name, soup)
+    chunks = []
+    prose = []
+    heading = ""
+    broker = metadata.get("broker")
+    for tag in _prose_blocks(soup):
+        if tag.name in {"h1", "h2", "h3", "table"}:
+            chunks.extend(_prose_chunks(prose, heading, metadata))
+            prose.clear()
+            if tag.name != "table":
+                heading = _text(tag)
+                if broker:
+                    heading = f"{broker} | {heading}"
+                continue
+            table_text = table_to_text(str(tag))
+            lines = table_text.splitlines()
+            if not lines:
+                continue
+            caption = tag.find("caption", recursive=False)
+            title = _text(caption) if caption else ""
+            if title:
+                lines = lines[len(_bounded_lines(title, MAX_LINE_CHARS)):]
+            for row in lines:
+                years = sorted({
+                    int(match.group()) for field in row.split(" | ")[1:]
+                    if (match := YEAR.search(field.partition(": ")[0]))
+                })
+                chunks.append(Document(
+                    page_content=f"{title[:MAX_LINE_CHARS]}\n{row}" if title else row,
+                    metadata={**metadata, "table_caption": title, "covered_years": years},
+                ))
+        elif value := _text(tag):
+            if prose and prose[-1].endswith("\n"):
+                prose[-1] += value
+            elif "speaker" in tag.get("class", []):
+                prose.append(f"{value}\n")
+            else:
+                prose.append(value)
+    chunks.extend(_prose_chunks(prose, heading, metadata))
+    return chunks
 
 
 def parse_query(question: str) -> dict:
@@ -62,7 +536,13 @@ def parse_query(question: str) -> dict:
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
     ### YOUR CODE HERE
-    return {}
+    year = YEAR.search(question)
+    try:
+        companies = list(_extract_companies(question))
+    except Exception:
+        companies = []
+    return {"companies": companies, "fiscal_year": int(year.group()) if year else None,
+            "doc_type": _query_type(question)}
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -71,7 +551,7 @@ def build_index(chunks: list[Document]) -> Any:
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
     ### YOUR CODE HERE
-    return None
+    return _make_index(chunks, _tokenize)
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -80,7 +560,10 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     ### YOUR CODE HERE
-    return []
+    return _ranked_chunks(
+        index, question, filter_metadata=True, prefer_evidence=True,
+        balance_companies=True, require_evidence=True,
+    )
 
 
 # =============================================================================
