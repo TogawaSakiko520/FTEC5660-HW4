@@ -32,7 +32,7 @@ flowchart TD
 
 The program reads the company, fiscal year, and document type from each report's cover. It splits prose at section boundaries and keeps each table row with its column labels and caption. This preserves details such as the years and units of financial values. DeepSeek finds the companies named in each question. Python checks their roles and identifies the requested year and report type, including phrases such as *earnings-call* and *investment recommendation*. The retriever uses BM25 to score word matches and checks that passages support the requested facts. For example, a comparison column in the FY2024 annual report can contain values for FY2023. The retriever selects one passage per company and requires evidence for both companies in a comparison. If any required fact is missing, it returns an empty list and the runner outputs `NOT_FOUND`.
 
-### Ablation study
+### Ablation study (Task 5)
 
 All variants use the same 40 documents, 60 questions, and fixed `deepseek-v4-flash` generator. B0 extracts plain text with BeautifulSoup, splits it at 1,500 characters with 150 characters of overlap, and uses BM25 to return the five highest-ranked passages. The baseline splits words at whitespace and lowercases them. Each row after B0 changes one component. V3–V7 share the same set of parsed questions, and their reported times each include the time needed to parse that set.
 
@@ -60,7 +60,7 @@ Earlier checks included a temporary copy of the public set with changed company 
 - **Company coverage and abstention.** For the comparison in q021, B0 found a passage for Northgate Robotics and missed Northgate Payments. V6 returned one strong passage per company, preserving all 46 hits with fewer passages. V6 still returned a report for q019, which asks about lobbying expenses the company did not disclose. V7 returned an empty list for all 14 unsupported questions and skipped their answer-generation calls.
 - **Source attribution and wording.** During development, the parser treated the broker in q007 as a company to look up. It now checks who issued a rating or set a target price. The research passage includes the broker's name alongside the evidence. The regression checks also cover comparisons introduced with *Between A and B* and reporting verbs such as *record* that need no match in a revenue row.
 
-## Reflection
+## Reflection (Task 6)
 
 If personal AI agents become good at writing, programming, and research, I would want to be someone who can make a careful decision and stand behind it. I would still like to build software that gives people a better basis for making decisions. In finance, a system can produce an impressive report while leaving its most important assumption hidden. I would like to build tools that show where a number came from and give a colleague enough information to challenge it. That ambition would still matter to me if an agent could write most of the code.
 
